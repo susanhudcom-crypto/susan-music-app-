@@ -33,9 +33,34 @@ jobs:
           New-Item -ItemType Junction -Path "$tc\build-tools-35.0.0\android-15" -Target "$sdk\build-tools\35.0.0" | Out-Null
           New-Item -ItemType Junction -Path "$tc\platforms-android-35\android-35" -Target "$sdk\platforms\android-35" | Out-Null
 
+          $PSNativeCommandUseErrorActionPreference = $false
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $script:missing = @()
           function Get-Lib($repo, $group, $name, $ver, $ext, $dir) {
-            $base = @{ g = "https://dl.google.com/dl/android/maven2"; c = "https://repo1.maven.org/maven2" }[$repo]
-            curl.exe -fsSL -o "$tc\$dir\$name-$ver.$ext" "$base/$($group.Replace('.','/'))/$name/$ver/$name-$ver.$ext"
+            $google = "https://dl.google.com/dl/android/maven2"
+            $central = "https://repo1.maven.org/maven2"
+            $bases = if ($repo -eq "g") { $google, $central } else { $central, $google }
+            $path = "$($group.Replace('.','/'))/$name/$ver/$name-$ver"
+            $out = "$tc\$dir\$name-$ver.$ext"
+            foreach ($base in $bases) {
+              curl.exe -fsSL --retry 3 -o $out "$base/$path.$ext"
+              if ($LASTEXITCODE -eq 0) { Write-Host "OK $name $ver"; return }
+            }
+            # some libraries are published only as .aar: take the jar out of it
+            if ($ext -eq "jar") {
+              foreach ($base in $bases) {
+                $aar = "$env:RUNNER_TEMP\$name-$ver.aar"
+                curl.exe -fsSL --retry 3 -o $aar "$base/$path.aar"
+                if ($LASTEXITCODE -eq 0) {
+                  $z = [System.IO.Compression.ZipFile]::OpenRead($aar)
+                  [System.IO.Compression.ZipFileExtensions]::ExtractToFile($z.GetEntry("classes.jar"), $out, $true)
+                  $z.Dispose()
+                  Write-Host "OK $name $ver (from aar)"; return
+                }
+              }
+            }
+            Write-Host "MISSING $group $name $ver $ext"
+            $script:missing += "${group}:${name}:${ver} ($ext)"
           }
           Get-Lib g com.google.android.gms play-services-wearable 20.0.1 aar gms
           Get-Lib g com.google.android.gms play-services-base 18.5.0 aar gms
@@ -56,7 +81,9 @@ jobs:
           Get-Lib c org.jetbrains.kotlin kotlin-stdlib 2.0.21 jar wear
           Get-Lib c org.jetbrains.kotlinx kotlinx-coroutines-core-jvm 1.9.0 jar wear
           Get-Lib c org.jetbrains.kotlinx kotlinx-coroutines-android 1.9.0 jar wear
+          if ($script:missing.Count -gt 0) { throw "Not found: $($script:missing -join ', ')" }
           "PRISM_TOOLCHAIN=$tc" >> $env:GITHUB_ENV
+          $global:LASTEXITCODE = 0
 
       - name: Build APK
         shell: powershell
